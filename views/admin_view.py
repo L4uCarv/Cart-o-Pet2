@@ -4,7 +4,7 @@ import streamlit as st
 from services.supabase_client import erro
 from datetime import date
 
-from services import email_service
+from services import email_service, lembretes as lemb
 from utils import conciliacao as conc
 from utils import iban as iban_util
 from utils.exportar import para_csv, para_excel
@@ -605,6 +605,53 @@ def conciliacao(sb):
         st.caption("Não há crédito correspondente no extrato. Não aprovar até aparecer.")
 
 
+def lembretes_email(sb):
+  st.subheader("📧 Lembretes de vacinas e desparasitações")
+  st.caption("Cada dono recebe um e-mail com as doses que vencem nos próximos 7 dias, hoje ou em atraso (até 30 dias). "
+             "Cada aviso é enviado uma única vez, e quem desligou os lembretes não recebe. O envio diário é automático (GitHub Actions); "
+             "aqui podes pré-visualizar e enviar à mão.")
+  try:
+    linhas = sb.rpc("admin_lembretes_previstos").execute().data or []
+  except Exception as e:
+    st.error(erro(e))
+    return
+  if not linhas:
+    st.success("Não há lembretes por enviar neste momento.")
+    return
+  grupos = lemb.agrupar(linhas)
+  k1, k2 = st.columns(2)
+  k1.metric("Avisos por enviar", len(linhas))
+  k2.metric("E-mails (um por dono)", len(grupos))
+  df = pd.DataFrame(linhas)
+  df["proxima_dose"] = pd.to_datetime(df["proxima_dose"]).dt.strftime("%d/%m/%Y")
+  df["tipo"] = df["tipo"].map(lambda x: lemb.TIPOS.get(x, x))
+  df["quando"] = df["dias"].map(lambda d: lemb.quando(int(d)))
+  st.dataframe(df[["tutor_nome", "tutor_email", "animal_nome", "tipo", "produto", "proxima_dose", "quando"]].rename(columns={
+      "tutor_nome": "Dono", "tutor_email": "E-mail", "animal_nome": "Animal", "tipo": "Tipo", "produto": "Produto",
+      "proxima_dose": "Data", "quando": "Quando"}), use_container_width=True, hide_index=True)
+  ex = grupos[0]
+  with st.expander("Ver o e-mail de exemplo"):
+    assunto, texto, _ = lemb.montar(ex, c.empresa()["nome"], st.secrets.get("APP_URL", ""))
+    st.markdown(f"**Para:** {ex['email']}  \n**Assunto:** {assunto}")
+    st.code(texto, language=None)
+  cfg = smtp_cfg()
+  if not email_service.configurado(cfg):
+    st.info("Para enviar, configura SMTP_HOST, SMTP_USER e SMTP_PASSWORD nos Secrets.")
+  if st.button(f"✉️ Enviar agora ({len(grupos)} e-mail(s))", type="primary", disabled=not email_service.configurado(cfg), key="lemb_enviar"):
+    def enviar(para, assunto, texto, html):
+      return email_service.enviar_html(cfg, para, assunto, texto, html)
+
+    def marcar(rows):
+      sb.table("lembretes_enviados").upsert(rows, on_conflict="registo_id,aviso", ignore_duplicates=True).execute()
+    r = lemb.processar(linhas, enviar, marcar, empresa=c.empresa()["nome"], app_url=st.secrets.get("APP_URL", ""))
+    auditar(sb, "LEMBRETES_ENVIADOS", f"{r['avisos']} aviso(s) em {r['destinatarios']} e-mail(s); falhas: {len(r['falhas'])}")
+    msg = f"{r['avisos']} aviso(s) enviados em {r['destinatarios']} e-mail(s)."
+    if r["falhas"]:
+      msg += " Falhas: " + "; ".join(f"{e} ({m})" for e, m in r["falhas"][:3])
+    c.aviso(msg)
+    st.rerun()
+
+
 def render_admin_dashboard(sb, papel):
   st.title("🛠️ Painel de Administração")
   if papel == "financeiro":
@@ -612,9 +659,9 @@ def render_admin_dashboard(sb, papel):
     funcoes = [pagamentos, conciliacao, planos, metodos_pagamento, lambda s: relatorios(s, papel)]
   else:
     nomes = ["📊 Visão geral", "🏥 Credenciamentos", "💳 Pagamentos", "🔎 Conciliação", "📦 Planos", "🏦 Métodos de pagamento",
-             "📥 Relatórios", "👥 Utilizadores", "🧾 Auditoria"]
+             "📥 Relatórios", "📧 Lembretes", "👥 Utilizadores", "🧾 Auditoria"]
     funcoes = [visao_geral, credenciamentos, pagamentos, conciliacao, planos, metodos_pagamento,
-               lambda s: relatorios(s, papel), utilizadores, auditoria]
+               lambda s: relatorios(s, papel), lembretes_email, utilizadores, auditoria]
   for aba, funcao in zip(st.tabs(nomes), funcoes):
     with aba:
       funcao(sb)
